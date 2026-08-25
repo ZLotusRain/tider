@@ -282,7 +282,7 @@ class URL:
         )
 
 
-def parse_h2_headers(headers: List[Tuple[bytes]], encoding=None):
+def parse_h2_headers(headers: List[Tuple[bytes, bytes]], encoding=None) -> List[Tuple[str, str]]:
     if encoding is None:
         for enc in ["ascii", "utf-8"]:
             for key, value in headers:
@@ -300,14 +300,14 @@ def parse_h2_headers(headers: List[Tuple[bytes]], encoding=None):
             # The ISO-8859-1 encoding covers all 256 code points in a byte,
             # so will never raise decode errors.
             encoding = "iso-8859-1"
-    return {item[0].decode(encoding): item[1].decode(encoding) for item in headers}
+    return [(name.decode(encoding), value.decode(encoding)) for name, value in headers]
 
 
 class HTTP2Response:
     CONTENT_DECODERS = list(SUPPORTED_DECODERS.keys())
     REDIRECT_STATUSES = [301, 302, 303, 307, 308]
 
-    def __init__(self, body, headers: List[Tuple[bytes]], status, version, reason=None,
+    def __init__(self, body, headers: List[Tuple[bytes, bytes]], status, version, reason=None,
                  preload_content=True, decode_content=True, request_method=None, request_url=None, retries=None, **_):
         self.headers = HTTPHeaderDict(parse_h2_headers(headers))
         self.status = status
@@ -401,7 +401,7 @@ class HTTP2Response:
         return False
 
     def release_conn(self):
-        pass
+        self.close()
 
     def drain_conn(self):
         """
@@ -411,6 +411,8 @@ class HTTP2Response:
             self.read()
         except (HTTPError, OSError):
             pass
+        finally:
+            self.release_conn()
 
     @property
     def data(self) -> bytes:
