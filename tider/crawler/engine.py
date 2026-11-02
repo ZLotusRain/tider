@@ -252,6 +252,9 @@ class HeartEngine:
             self.maybe_wakeup()
             last_error_time, last_failure_time = self._flush_errors_and_failures(last_error_time, last_failure_time)
             self.explorer.clear_idle_conns()
+        # Workers may stop before the engine enters the loop again.
+        if state.stop_requested() or state.terminate_requested():
+            return self.close_spider(spider, reason='shutdown')
         self.close_spider(spider, reason='finished')
         self.crawler.backend.mark_as_done()
 
@@ -327,7 +330,7 @@ class HeartEngine:
             immediate_download = result.meta.get('immediate_download')
             drain_acquired = False
             try:
-                while not immediate_download and overload():
+                while shutdown_requested() or (not immediate_download and overload()):
                     if shutdown_requested():
                         close_result(result)
                         return
