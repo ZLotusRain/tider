@@ -245,22 +245,18 @@ class Parser:
                     spider_outputs = _get_spider_outputs(callback, response, cb_kwargs=cb_kwargs)
 
                 order = 0
-                # sleep to switch thread
-                for output in iter_generator(spider_outputs, sleep=self.crawler.sleep):
-                    # maybe iter spider outputs directly.
-                    state.maybe_shutdown()
-                    if self._spider_output_filter(output, response):
-                        if isinstance(output, Request):
-                            self._inherit_request_proxy(output, request)
-                        if node and isinstance(output, Request):
-                            if not output.meta.get('promise_order'):
-                                output.meta['promise_order'] = order
-                                order += 1
-                            node.add_child(output)  # already SCHEDULED
-                            if output.meta.get('promise_node'):
-                                self._process_spider_output(output, request)
-                        else:
+                for output in self._iter_spider_outputs(spider_outputs, response):
+                    if isinstance(output, Request):
+                        self._inherit_request_proxy(output, request)
+                    if node and isinstance(output, Request):
+                        if not output.meta.get('promise_order'):
+                            output.meta['promise_order'] = order
+                            order += 1
+                        node.add_child(output)  # already SCHEDULED
+                        if output.meta.get('promise_node'):
                             self._process_spider_output(output, request)
+                    else:
+                        self._process_spider_output(output, request)
             except Exception as e:
                 logger.exception(f"Parser bug processing {request}")
                 error = {
@@ -328,6 +324,19 @@ class Parser:
             if output.proxy is request.proxy:
                 output.bind_proxy(Proxy())
 
+    def _iter_spider_outputs(self, outputs, response):
+        for output in iter_generator(outputs, sleep=self.crawler.sleep):
+            state.maybe_shutdown()
+            if self._spider_output_filter(output, response):
+                yield output
+                continue
+
+            # A filtered request will never reach parse() with its own response.
+            node = output.meta.pop('promise_node', None)
+            output.close()
+            if node is not None:
+                yield from self._iter_spider_outputs(node.on_filtered(), response)
+
     def _spider_output_filter(self, request, response):
         if isinstance(request, Request):
             if 'depth' not in response.meta:
@@ -342,12 +351,11 @@ class Parser:
                     {'maxdepth': self.max_depth, 'requrl': request.url},
                 )
                 failure = {
-                    "request": request.to_dict(spider=self.crawler.spider, encode_body=True),
+                    "request": _request_snapshot(request, self.crawler.spider),
                     "reason": "Exceeded max depth",
                     "time": int(time.time() * 1000)
                 }
                 self.crawler.spider.meta['failures'].append(failure)
-                request.close()
                 return False
 
             if 'parse_times' not in request.meta:
@@ -360,12 +368,11 @@ class Parser:
                     {'max_parse_times': self.max_depth, 'requrl': request.url},
                 )
                 failure = {
-                    "request": request.to_dict(spider=self.crawler.spider, encode_body=True),
+                    "request": _request_snapshot(request, self.crawler.spider),
                     "reason": "Exceeded max parse times",
                     "time": int(time.time() * 1000)
                 }
                 self.crawler.spider.meta['failures'].append(failure)
-                request.close()
                 return False
 
         return True

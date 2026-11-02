@@ -206,6 +206,14 @@ class PromiseNode:
                 cb_kwargs.setdefault(k, v)
             parent = parent.root.parent
      
+    def on_filtered(self):
+        # Resuming the whole promise here would schedule pending siblings recursively.
+        promise = self.root.promise
+        self.state = NodeState.EXECUTED
+        self.on_executed()
+        if not promise.root.children:
+            return promise.then()
+
     def on_executed(self):
         if not self._is_root:
             try:
@@ -342,6 +350,8 @@ class Promise:
             # if promise has already resolved, then skip this.
             return
         self.root.update_state()  # avoid misstate
+        if is_executed(self.state) and self.root.source is not None:
+            return
         if (is_executed(self.state) or is_rejected(self.state)) and not self.root.children:
             for result in iter_generator(self.on_resolved()):
                 yield result  # iter self.on_resolved() directly.
@@ -354,7 +364,8 @@ class Promise:
         kwargs = self.cb_kwargs.copy()
         kwargs.update(self.values)  # values in node should be processed
         callback = self.callback() if isinstance(self.callback, weakref.ReferenceType) else self.callback
-        # # clen parent promise before spawn child nodes.
+        interrupted = False
+        # clen parent promise before spawn child nodes.
         try:
             for result in iter_generator(callback(**kwargs)):
                 if result is None:
@@ -371,15 +382,16 @@ class Promise:
         except Exception:
             self.reject()  # reserved
             raise
+        except BaseException:
+            # Shutdown and generator closure leave undelivered results pending.
+            interrupted = True
+            raise
         finally:
             del callback, kwargs
-
-            self.root.state = NodeState.RESOLVED
-            if self.root.parent is not None:
-                # turn to parent promise
-                if self.root in self.root.parent.children:
-                    self.root.parent.children.remove(self.root)
-                for request in iter_generator(self.root.parent.then()):
-                    yield request
-            # clear root node and collect garbage.
-            self.clear()
+            if not interrupted:
+                self.root.state = NodeState.RESOLVED
+                if self.root.parent is not None:
+                    if self.root in self.root.parent.children:
+                        self.root.parent.children.remove(self.root)
+                    yield from iter_generator(self.root.parent.then())
+                self.clear()
