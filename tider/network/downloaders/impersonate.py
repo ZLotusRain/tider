@@ -1,5 +1,6 @@
 import _queue
 import threading
+import weakref
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -206,8 +207,8 @@ class CurlPool:
     """Small bounded idle pool for curl_cffi Curl handles.
 
     A Curl handle keeps libcurl's connection cache across ``reset()``, so
-    successful direct requests can reuse handles without adding another active
-    concurrency limit beside Tider's explorer pipeline.
+    successful direct requests with matching profiles can reuse handles within
+    Tider's explorer concurrency model.
     """
 
     def __init__(
@@ -247,13 +248,13 @@ class CurlPool:
         kept = deque()
         expired = []
         while self._idle:
-            last_used, created_at, curl = self._idle.popleft()
+            last_used, created_at, curl, profile = self._idle.popleft()
             idle_expired = self.idle_ttl and now - last_used >= self.idle_ttl
             lifetime_expired = self.max_lifetime and now - created_at >= self.max_lifetime
             if idle_expired or lifetime_expired:
                 expired.append(curl)
             else:
-                kept.append((last_used, created_at, curl))
+                kept.append((last_used, created_at, curl, profile))
         self._idle = kept
         return expired
 
@@ -263,9 +264,9 @@ class CurlPool:
             with suppress(Exception):
                 curl.close()
 
-    def acquire(self):
-        """Return an idle Curl handle or create a new one."""
-        expired = []
+    def acquire(self, profile=None):
+        """Return a matching idle Curl handle or create a new one."""
+        discarded = []
         curl = None
         created_at = None
         now = preferred_clock()
@@ -273,21 +274,22 @@ class CurlPool:
             if self._closed:
                 raise RuntimeError("CurlPool is closed")
             while self._idle:
-                last_used, created_at, curl = self._idle.pop()
+                last_used, created_at, curl, previous_profile = self._idle.pop()
                 idle_expired = self.idle_ttl and now - last_used >= self.idle_ttl
                 lifetime_expired = self.max_lifetime and now - created_at >= self.max_lifetime
-                if not (idle_expired or lifetime_expired):
+                # reset() preserves connections established with the previous profile.
+                if not (idle_expired or lifetime_expired or previous_profile != profile):
                     break
-                expired.append(curl)
+                discarded.append(curl)
                 curl = None
 
-        self._close_curls(expired)
+        self._close_curls(discarded)
         if curl is None:
             curl = self.new_curl()
             created_at = preferred_clock()
-        return _CurlHandle(self, curl, created_at=created_at)
+        return _CurlHandle(self, curl, created_at=created_at, profile=profile)
 
-    def release(self, curl, created_at, reusable=True):
+    def release(self, curl, created_at, reusable=True, profile=None):
         if curl is None:
             return
 
@@ -306,7 +308,7 @@ class CurlPool:
         close_curl = True
         with self._lock:
             if reusable and not self._closed and len(self._idle) < self.maxsize:
-                self._idle.append((now, created_at, curl))
+                self._idle.append((now, created_at, curl, profile))
                 close_curl = False
 
         if close_curl:
@@ -321,18 +323,19 @@ class CurlPool:
     def close(self):
         with self._lock:
             self._closed = True
-            idle = [curl for _, _, curl in self._idle]
+            idle = [curl for _, _, curl, _ in self._idle]
             self._idle.clear()
         self._close_curls(idle)
 
 
 class _CurlHandle:
-    __slots__ = ("pool", "curl", "created_at", "_released")
+    __slots__ = ("pool", "curl", "created_at", "profile", "_released")
 
-    def __init__(self, pool, curl, created_at):
+    def __init__(self, pool, curl, created_at, profile=None):
         self.pool = pool
         self.curl = curl
         self.created_at = created_at
+        self.profile = profile
         self._released = False
 
     def release(self, reusable=True):
@@ -340,7 +343,7 @@ class _CurlHandle:
             return
         self._released = True
         curl, self.curl = self.curl, None
-        self.pool.release(curl, created_at=self.created_at, reusable=reusable)
+        self.pool.release(curl, created_at=self.created_at, reusable=reusable, profile=self.profile)
 
     def discard(self):
         self.release(reusable=False)
@@ -566,7 +569,7 @@ class ImpersonateDownloader:
 
     lazy = True
 
-    def __init__(self, concurrency=None, thread=None, stream_queue_maxsize=_STREAM_QUEUE_MAXSIZE):
+    def __init__(self, concurrency=None, thread=None, stream_queue_maxsize=_STREAM_QUEUE_MAXSIZE, reuse_proxy_connections=False):
         self._thread = thread
         self._concurrency = concurrency
         self._stream_queue_maxsize = max(1, int(stream_queue_maxsize))
@@ -574,6 +577,9 @@ class ImpersonateDownloader:
         self._idle_ttl = 60
         self._curl_max_lifetime = 600
         self._max_connects = 1
+        self._reuse_proxy_connections = bool(reuse_proxy_connections)
+        self._proxy_curl_pools = {}
+        self._proxy_pools_lock = threading.RLock()
         self._curl_executor = _CurlExecutor(thread, max_workers=self._pool_maxsize)
         self.curl_pool = CurlPool(
             maxsize=self._pool_maxsize,
@@ -604,11 +610,72 @@ class ImpersonateDownloader:
             stream_queue_maxsize=crawler.settings.getint(
                 "IMPERSONATE_STREAM_QUEUE_MAXSIZE", _STREAM_QUEUE_MAXSIZE,
             ),
+            reuse_proxy_connections=(
+                crawler.settings.getbool("IMPERSONATE_REUSE_PROXY_CONNECTIONS")
+                or crawler.settings.getbool("DOWNLOADER_ISOLATE_PROXY_POOLS")
+            ),
         )
+
+    @staticmethod
+    def _has_custom_profile(request):
+        return bool(
+            request.meta.get("impersonate_ja3")
+            or request.meta.get("impersonate_akamai")
+            or request.meta.get("impersonate_extra_fp")
+            or request.meta.get("impersonate_curl_options")
+        )
+
+    def _pool_for_proxy(self, request, prepared, selected_proxy=None):
+        if not self._reuse_proxy_connections or request.stream or self._has_custom_profile(request):
+            return None
+        proxy = request.proxy
+        if proxy is None or proxy.disposable or not proxy.valid:
+            return None
+        if selected_proxy is None:
+            selected_proxy = request.selected_proxy
+        if not selected_proxy:
+            return None
+        impersonate = request.impersonate if isinstance(request.impersonate, str) else "chrome"
+        headers = getattr(prepared, "headers", None) or {}
+        user_agent = next((v for k, v in headers.items() if k.lower() == "user-agent"), None)
+        proxy_ref = proxy.weak()
+        key = (proxy_ref, selected_proxy, impersonate, bool(request.http2), user_agent)
+        with self._proxy_pools_lock:
+            pool = self._proxy_curl_pools.get(key)
+            if pool is None:
+                pool = CurlPool(
+                    maxsize=1,
+                    idle_ttl=self._idle_ttl,
+                    max_lifetime=self._curl_max_lifetime,
+                    max_connects=self._max_connects,
+                    curl_cls=self.curl_pool.curl_cls,
+                )
+                self._proxy_curl_pools[key] = pool
+                weakref.finalize(proxy, pool.close)
+        return pool
 
     def close_expired_connections(self):
         if self.curl_pool is not None:
             self.curl_pool.close_expired_connections()
+        with self._proxy_pools_lock:
+            entries = list(self._proxy_curl_pools.items())
+        expired = []
+        active = []
+        for key, pool in entries:
+            proxy = key[0]()
+            if proxy is None or not proxy.valid:
+                expired.append((key, pool))
+            else:
+                active.append(pool)
+        if expired:
+            with self._proxy_pools_lock:
+                for key, pool in expired:
+                    if self._proxy_curl_pools.get(key) is pool:
+                        self._proxy_curl_pools.pop(key, None)
+            for _, pool in expired:
+                pool.close()
+        for pool in active:
+            pool.close_expired_connections()
 
     @staticmethod
     def _safe_perform(curl):
@@ -729,10 +796,18 @@ class ImpersonateDownloader:
         headers.pop("Connection", None)
         try:
             selected_proxy = request.selected_proxy
-            reuse_curl = not request.stream and not selected_proxy
+            custom_profile = self._has_custom_profile(request)
+            reuse_curl = not request.stream and not selected_proxy and not custom_profile
             if reuse_curl:
-                curl_handle = self.curl_pool.acquire()
+                curl_handle = self.curl_pool.acquire(profile=(impersonate, request.http2))
                 curl = curl_handle.curl
+            elif selected_proxy:
+                proxy_pool = self._pool_for_proxy(request, prepared, selected_proxy=selected_proxy)
+                if proxy_pool is not None:
+                    curl_handle = proxy_pool.acquire(profile=(impersonate, request.http2))
+                    curl = curl_handle.curl
+                else:
+                    curl = self.curl_pool.new_curl()
             else:
                 curl = self.curl_pool.new_curl()
             body = b"" if prepared.body is None else prepared.body
@@ -859,6 +934,11 @@ class ImpersonateDownloader:
                         close()
 
     def close(self):
+        with self._proxy_pools_lock:
+            proxy_pools = list(self._proxy_curl_pools.values())
+            self._proxy_curl_pools.clear()
+        for pool in proxy_pools:
+            pool.close()
         if self.curl_pool is not None:
             self.curl_pool.close()
             self.curl_pool = None
