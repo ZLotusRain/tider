@@ -166,6 +166,8 @@ class Crawler:
     def update_settings(self):
         set_setting = partial(self.settings.set, priority='cmdline')
         set_setting("CONCURRENCY", self.concurrency)
+        if self.broker_transport != 'default':
+            set_setting('BROKER_TRANSPORT', self.broker_transport)
         set_setting("SCHEDULER", self.scheduler_cls)
         set_setting("EXPLORER", self.explorer_cls)
         set_setting("STATS_CLASS", self.stats_cls)

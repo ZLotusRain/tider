@@ -672,13 +672,17 @@ class AMQPBroker(Broker):
         body_encoding = body_encoding or settings.get('BROKER_BODY_ENCODING')
         transport_options.update({'body_encoding': body_encoding})
 
+        transport = transport or self.crawler.broker_transport
+        if transport == 'default':
+            transport = None
+
         return self.Connection(
             hostname=url,
             userid=userid or settings.get('BROKER_USER'),
             password=password or settings.get('BROKER_PASSWORD'),
             virtual_host=virtual_host or settings.get('BROKER_VHOST'),
             port=port or settings.get('BROKER_PORT'),
-            transport=transport or settings.get('BROKER_TRANSPORT'),
+            transport=transport,
             ssl=ssl,
             heartbeat=heartbeat,
             login_method=login_method or settings.get('BROKER_LOGIN_METHOD'),
