@@ -1,4 +1,5 @@
 import re
+import ast
 import json
 import _string
 import logging
@@ -16,6 +17,26 @@ from tider.utils.url import parse_url_host
 
 
 __all__ = ('Page', 'GraphSpider', )
+
+
+def _safe_lambda_exec(lambda_str, value, context):
+    """Evaluate a one- or two-argument lambda as a restricted expression."""
+    expression = ast.parse(lambda_str, mode='eval').body
+    if not isinstance(expression, ast.Lambda):
+        raise ValueError("on_extract must be a lambda expression")
+    args = expression.args
+    parameters = args.posonlyargs + args.args
+    if len(parameters) not in (1, 2) or args.vararg or args.kwarg or args.kwonlyargs or args.defaults:
+        raise ValueError("on_extract must accept value and optionally context")
+    names = dict(zip((arg.arg for arg in parameters), (value, context)))
+    evaluator = simpleeval.EvalWithCompoundTypes(
+        names=names, functions={'str': str, 'int': int, 'float': float, 'bool': bool, 'len': len},
+        allowed_attrs={
+            str: ('strip', 'lstrip', 'rstrip', 'lower', 'upper', 'replace', 'split', 'rsplit', 'join'),
+            dict: ('get',),
+        },
+    )
+    return evaluator.eval(lambda_str, previously_parsed=expression.body)
 
 
 class Formatter(BaseFormatter):
@@ -53,7 +74,11 @@ def _format(format_string: str, *args, **kwargs) -> str:
             return args[int(field_name)]
         else:
             return kwargs[field_name]
-    else:
+    try:
+        # '{"size":15}'
+        json.loads(format_string)
+        return format_string
+    except json.JSONDecodeError:
         return Formatter().format(format_string, *args, **kwargs)
 
 
@@ -76,7 +101,7 @@ def _format_dict(d: dict, *args, **kwargs) -> dict:
 class Page:
     """Route/Hub"""
 
-    EXTRACT_CONFIG_ARGS = ('value', 'xpath', 'xpath_all', 'regex', 'regex_all', 'jsonpath', 'functions')
+    EXTRACT_CONFIG_ARGS = ('value', 'xpath', 'xpath_all', 'regex', 'regex_all', 'jsonpath', 'functions', 'on_extract')
 
     def __init__(self, spider, page_id, context=None, request=None, items=None, cookies=None,
                  page_size=0, end_page=-1, total_page=None, total_num=None, next_pages=None,
@@ -267,9 +292,10 @@ class Page:
         # config_or_val maybe can't be extracted -> TypeError: unexpected keyword argument
         return self._extract(source=source, context=ctx, **config_or_val)
 
-    def _extract(self, source: Union[Response, Selector, dict, str, None] = None, value: Any = None,
-                 xpath: str = None, xpath_all: str = None, regex: str = None, regex_all: str = None,
-                 jsonpath: str = None, context: dict = None, functions: Union[List[dict], dict, None] = None) -> Any:
+    def _extract(self, source: Union[Response, Selector, dict, str, None] = None, context: dict = None,
+                 value: Any = None, xpath: str = None, xpath_all: str = None, regex: str = None, regex_all: str = None,
+                 jsonpath: str = None,  functions: Union[List[dict], dict, None] = None,
+                 on_extract: Union[str, None] = None, **kwargs) -> Any:
         result = None
         if value is not None:
             result = value
@@ -324,6 +350,8 @@ class Page:
             functions = [functions]
         for function in functions:
             result = self.call(function['name'], (result, ), params=function.get('params'), context=context)
+        if on_extract:
+            result = _safe_lambda_exec(on_extract, result, context)
         if isinstance(result, str):
             result = _format(result, **context)
         elif isinstance(result, dict):
@@ -433,15 +461,22 @@ class Page:
                     yield from self.gen_next_pages(pages=pages, context=item_context, item=new_item, callback=callback)
                 else:
                     yield from self.finalize_item(new_item)
+        # total_page += 1? total_page = -1
         context = context.copy()
         page_num = context.get('page_num', 1)
-        if page_num + 1 <= total_page or (total_page == -1 and found):
-            context.update({"page_num": page_num + 1, "total_page": total_page})
-            yield self.gen_request(context=context)
-        else:
-            pages = self._next_pages.get('pages', [])
-            callback = self._next_pages.get('callback', None)
-            yield from self.gen_next_pages(pages=pages, callback=callback, context=context)
+        if (page_num - 1) % 10 == 0 or page_num == total_page:
+            if page_num < total_page or (total_page == -1 and found):
+                end_page = page_num + 10
+                if total_page != -1:
+                    end_page = min(total_page, end_page)
+                for next_page_num in range(page_num + 1, end_page + 1):
+                    context_copy = context.copy()
+                    context_copy.update({'page_num': next_page_num, "total_page": total_page})
+                    yield self.gen_request(context=context_copy)
+            else:
+                pages = self._next_pages.get('pages', [])
+                callback = self._next_pages.get('callback', None)
+                yield from self.gen_next_pages(pages=pages, callback=callback, context=context)
 
     def finalize_item(self, item):
         yield from self._spider.finalize_item(item)
